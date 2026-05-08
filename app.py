@@ -22,6 +22,11 @@ import uvicorn
 # =========================================================
 DLL_PATH = r"C:\Users\User\Desktop\EN-HCNetSDKV6.1.9.4_build20220412_win64\EN-HCNetSDKV6.1.9.4_build20220412_win64\lib"
 UPLOAD_DIR = "uploads"
+BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:9000/api/hikcentral").rstrip("/")
+BACKEND_BRIDGE_TOKEN = os.getenv("BACKEND_BRIDGE_TOKEN") or os.getenv("HIKVISION_BRIDGE_TOKEN") or os.getenv("HIKCENTRAL_BRIDGE_TOKEN")
+BACKEND_ADMIN_TOKEN = os.getenv("BACKEND_ADMIN_TOKEN")
+BACKEND_EVENT_TIMEOUT = float(os.getenv("BACKEND_EVENT_TIMEOUT", "10"))
+DEFAULT_ATTENDANCE_DIRECTION = os.getenv("DEFAULT_ATTENDANCE_DIRECTION", "CHECK_IN")
 DB_CONFIG = {
     "host": os.getenv("POSTGRES_HOST", "localhost"),
     "port": int(os.getenv("POSTGRES_PORT", "5432")),
@@ -300,10 +305,19 @@ class ConnectRequest(BaseModel):
 
 
 class VerifyRequest(BaseModel):
-    person_id: str
+    person_id: str | None = None
+    person_name: str | None = None
     device_ip: str | None = None
     result: str = "verified"
     method: str = "face"
+    event_id: str | None = None
+    event_type: str | None = None
+    direction: str | None = None
+    access_point_id: str | None = None
+    hikcentral_point_id: str | None = None
+    card_no: str | None = None
+    message: str | None = None
+    raw: dict | None = None
 
 
 # =========================================================
@@ -474,6 +488,12 @@ class HikvisionService:
             "username": self.username,
             "connected_at": self.connected_at,
             "last_error": self.last_error,
+            "backend": {
+                "url": BACKEND_URL,
+                "event_url": backend_event_url(),
+                "bridge_token_configured": bool(BACKEND_BRIDGE_TOKEN),
+                "admin_token_configured": bool(BACKEND_ADMIN_TOKEN),
+            },
         }
 
     def cleanup(self):
@@ -647,6 +667,150 @@ def public_upload_url(path: str | None) -> str | None:
     return f"/uploads/{os.path.basename(path)}"
 
 
+def backend_headers():
+    headers = {"Content-Type": "application/json"}
+    if BACKEND_BRIDGE_TOKEN:
+        headers["X-Bridge-Token"] = BACKEND_BRIDGE_TOKEN
+    elif BACKEND_ADMIN_TOKEN:
+        headers["Authorization"] = f"Bearer {BACKEND_ADMIN_TOKEN}"
+    return headers
+
+
+def backend_event_url():
+    if BACKEND_BRIDGE_TOKEN:
+        return f"{BACKEND_URL}/attendance/bridge/events"
+    return f"{BACKEND_URL}/attendance/events"
+
+
+def backend_people_url():
+    if BACKEND_BRIDGE_TOKEN:
+        return f"{BACKEND_URL}/people/bridge"
+    return f"{BACKEND_URL}/people"
+
+
+def normalize_backend_event_type(result: str | None, method: str | None, requested_type: str | None = None) -> str:
+    if requested_type:
+        return requested_type.upper()
+
+    normalized_result = (result or "").lower()
+    normalized_method = (method or "").lower()
+
+    if normalized_result in ("denied", "failed", "rejected", "not_recognized", "unknown"):
+        return "FACE_NOT_RECOGNIZED" if normalized_method in ("face", "simulated") else "ACCESS_DENIED"
+
+    if normalized_method in ("face", "simulated"):
+        return "FACE_RECOGNIZED"
+
+    return "ACCESS_GRANTED"
+
+
+def forward_event_to_backend(event: dict, raw_payload: dict | None = None):
+    if not BACKEND_BRIDGE_TOKEN and not BACKEND_ADMIN_TOKEN:
+        return {
+            "ok": False,
+            "skipped": True,
+            "message": "Backend forwarding skipped. Set BACKEND_BRIDGE_TOKEN or BACKEND_ADMIN_TOKEN.",
+        }
+
+    success = str(event.get("result") or "").lower() not in ("denied", "failed", "rejected", "not_recognized", "unknown")
+    payload = {
+        "hikcentral_event_id": event.get("event_id"),
+        "event_type": normalize_backend_event_type(event.get("result"), event.get("method"), event.get("event_type")),
+        "credential_type": "FACE" if (event.get("method") in (None, "face", "simulated")) else "UNKNOWN",
+        "direction": event.get("direction") or DEFAULT_ATTENDANCE_DIRECTION,
+        "event_time": event.get("received_at"),
+        "person_external_id": event.get("person_id"),
+        "person_id": event.get("person_id"),
+        "employee_no": event.get("person_id"),
+        "person_name": event.get("name"),
+        "card_no": event.get("card_no") or event.get("person_id"),
+        "success": success,
+        "message": event.get("message") or event.get("result"),
+        "device_ip": event.get("device_ip"),
+        "access_point_id": event.get("access_point_id"),
+        "hikcentral_point_id": event.get("hikcentral_point_id"),
+        "raw": raw_payload or event,
+    }
+
+    try:
+        response = requests.post(
+            backend_event_url(),
+            headers=backend_headers(),
+            data=json.dumps(payload),
+            timeout=BACKEND_EVENT_TIMEOUT,
+        )
+        try:
+            response_body = response.json()
+        except ValueError:
+            response_body = response.text
+
+        return {
+            "ok": response.ok,
+            "status_code": response.status_code,
+            "url": backend_event_url(),
+            "response": response_body,
+        }
+    except requests.exceptions.RequestException as exc:
+        return {
+            "ok": False,
+            "status_code": 0,
+            "url": backend_event_url(),
+            "error": str(exc),
+        }
+
+
+def forward_person_to_backend(person: dict, enrollment: dict | None = None):
+    if not BACKEND_BRIDGE_TOKEN and not BACKEND_ADMIN_TOKEN:
+        return {
+            "ok": False,
+            "skipped": True,
+            "message": "Backend person sync skipped. Set BACKEND_BRIDGE_TOKEN or BACKEND_ADMIN_TOKEN.",
+        }
+
+    payload = {
+        "person_id": person.get("person_id"),
+        "id_number": person.get("person_id"),
+        "employee_no": person.get("person_id"),
+        "hikcentral_person_id": person.get("person_id"),
+        "hikcentral_employee_no": person.get("person_id"),
+        "name": person.get("name"),
+        "full_name": person.get("name"),
+        "photo_url": person.get("photo_url"),
+        "image_url": person.get("photo_url"),
+        "face_status": "ACTIVE" if enrollment and enrollment.get("ok") else "PENDING",
+        "raw": {
+            "person": person,
+            "enrollment": enrollment,
+        },
+    }
+
+    try:
+        response = requests.post(
+            backend_people_url(),
+            headers=backend_headers(),
+            data=json.dumps(payload),
+            timeout=BACKEND_EVENT_TIMEOUT,
+        )
+        try:
+            response_body = response.json()
+        except ValueError:
+            response_body = response.text
+
+        return {
+            "ok": response.ok,
+            "status_code": response.status_code,
+            "url": backend_people_url(),
+            "response": response_body,
+        }
+    except requests.exceptions.RequestException as exc:
+        return {
+            "ok": False,
+            "status_code": 0,
+            "url": backend_people_url(),
+            "error": str(exc),
+        }
+
+
 def find_person(person_id: str):
     with people_lock:
         with db_connect() as conn:
@@ -706,17 +870,38 @@ def upsert_person_record(person_id: str, name: str, image_path: str, validation:
                 return row_to_dict(cur.fetchone())
 
 
-def add_verification_event(person_id: str, result: str = "verified", method: str = "face", device_ip: str | None = None):
-    person = find_person(person_id)
+def add_verification_event(
+    person_id: str | None,
+    result: str = "verified",
+    method: str = "face",
+    device_ip: str | None = None,
+    person_name: str | None = None,
+    event_id: str | None = None,
+    event_type: str | None = None,
+    direction: str | None = None,
+    access_point_id: str | None = None,
+    hikcentral_point_id: str | None = None,
+    card_no: str | None = None,
+    message: str | None = None,
+    raw: dict | None = None,
+):
+    final_person_id = person_id or card_no or f"unknown-{str(uuid.uuid4())[:8]}"
+    person = find_person(final_person_id)
     event = {
-        "event_id": str(uuid.uuid4())[:8],
-        "person_id": person_id,
-        "name": person["name"] if person else None,
+        "event_id": event_id or str(uuid.uuid4())[:8],
+        "person_id": final_person_id,
+        "name": person_name or (person["name"] if person else None),
         "photo_url": person["photo_url"] if person else None,
         "result": result,
         "method": method,
         "device_ip": device_ip or hik.device_ip,
         "received_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "event_type": event_type,
+        "direction": direction,
+        "access_point_id": access_point_id,
+        "hikcentral_point_id": hikcentral_point_id,
+        "card_no": card_no,
+        "message": message,
     }
     with people_lock:
         with db_connect() as conn:
@@ -739,7 +924,11 @@ def add_verification_event(person_id: str, result: str = "verified", method: str
                         event["device_ip"],
                     )
                 )
-                return row_to_dict(cur.fetchone())
+                saved_event = row_to_dict(cur.fetchone())
+
+    backend_result = forward_event_to_backend({**event, **saved_event}, raw_payload=raw)
+    saved_event["backend"] = backend_result
+    return saved_event
 
 
 def make_sdk_time(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0):
@@ -2226,12 +2415,14 @@ async def add_person(
             validation=validation,
             enrollment=enrollment
         )
+        backend_person = forward_person_to_backend(person, enrollment)
 
         return {
             "ok": True,
-            "message": "Person saved. Device enrollment succeeded." if enrollment and enrollment.get("ok") else "Person saved locally. Device enrollment needs attention.",
+            "message": "Person saved, synced to backend, and enrolled on device." if backend_person.get("ok") and enrollment and enrollment.get("ok") else "Person saved; backend sync or device enrollment needs attention.",
             "person": person,
             "enrollment": enrollment,
+            "backend": backend_person,
         }
 
     except HTTPException:
@@ -2267,11 +2458,20 @@ def device_verify(payload: VerifyRequest):
         person_id=payload.person_id,
         result=payload.result,
         method=payload.method,
-        device_ip=payload.device_ip
+        device_ip=payload.device_ip,
+        person_name=payload.person_name,
+        event_id=payload.event_id,
+        event_type=payload.event_type,
+        direction=payload.direction,
+        access_point_id=payload.access_point_id,
+        hikcentral_point_id=payload.hikcentral_point_id,
+        card_no=payload.card_no,
+        message=payload.message,
+        raw=payload.dict(),
     )
     return {
         "ok": True,
-        "message": "Verification event saved",
+        "message": "Verification event saved and forwarded to backend" if event.get("backend", {}).get("ok") else "Verification event saved locally; backend forwarding needs attention",
         "event": event,
     }
 
@@ -2282,11 +2482,20 @@ def simulate_verify(payload: VerifyRequest):
         person_id=payload.person_id,
         result=payload.result,
         method="simulated",
-        device_ip=payload.device_ip
+        device_ip=payload.device_ip,
+        person_name=payload.person_name,
+        event_id=payload.event_id,
+        event_type=payload.event_type,
+        direction=payload.direction,
+        access_point_id=payload.access_point_id,
+        hikcentral_point_id=payload.hikcentral_point_id,
+        card_no=payload.card_no,
+        message=payload.message,
+        raw=payload.dict(),
     )
     return {
         "ok": True,
-        "message": "Simulated verification saved",
+        "message": "Simulated verification saved and forwarded to backend" if event.get("backend", {}).get("ok") else "Simulated verification saved locally; backend forwarding needs attention",
         "event": event,
     }
 
