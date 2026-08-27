@@ -5,6 +5,7 @@ import threading
 import asyncio
 import sys
 import json
+from pathlib import Path
 from ctypes import *
 from urllib3.exceptions import InsecureRequestWarning
 
@@ -20,10 +21,39 @@ import uvicorn
 # =========================================================
 # CONFIG
 # =========================================================
-DLL_PATH = r"C:\Users\User\Desktop\EN-HCNetSDKV6.1.9.4_build20220412_win64\EN-HCNetSDKV6.1.9.4_build20220412_win64\lib"
+def resolve_sdk_lib_path() -> str:
+    configured_path = os.getenv("HIKVISION_SDK_LIB") or os.getenv("HCNETSDK_LIB_PATH")
+    candidates = []
+    if configured_path:
+        candidates.append(Path(configured_path))
+
+    desktop = Path.home() / "Desktop"
+    candidates.extend([
+        desktop / "EN-HCNetSDKV6.1.9.4_build20220412_win64" / "EN-HCNetSDKV6.1.9.4_build20220412_win64" / "lib",
+        desktop / "EN-HCNetSDKV6.1.9.4_build20220412_win64" / "lib",
+        Path(r"C:\Users\User\Desktop\EN-HCNetSDKV6.1.9.4_build20220412_win64\EN-HCNetSDKV6.1.9.4_build20220412_win64\lib"),
+    ])
+
+    for candidate in candidates:
+        if (candidate / "HCNetSDK.dll").is_file():
+            return str(candidate)
+
+    checked = "\n".join(str(candidate) for candidate in candidates)
+    raise RuntimeError(
+        "HCNetSDK.dll was not found. Set HIKVISION_SDK_LIB to the SDK lib folder. Checked:\n"
+        f"{checked}"
+    )
+
+
+DLL_PATH = resolve_sdk_lib_path()
 UPLOAD_DIR = "uploads"
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:9000/api/hikcentral").rstrip("/")
-BACKEND_BRIDGE_TOKEN = os.getenv("BACKEND_BRIDGE_TOKEN") or os.getenv("HIKVISION_BRIDGE_TOKEN") or os.getenv("HIKCENTRAL_BRIDGE_TOKEN")
+BACKEND_BRIDGE_TOKEN = (
+    os.getenv("BACKEND_BRIDGE_TOKEN")
+    or os.getenv("HIKVISION_BRIDGE_TOKEN")
+    or os.getenv("HIKCENTRAL_BRIDGE_TOKEN")
+    or "local-kpp-bridge-token"
+)
 BACKEND_ADMIN_TOKEN = os.getenv("BACKEND_ADMIN_TOKEN")
 BACKEND_EVENT_TIMEOUT = float(os.getenv("BACKEND_EVENT_TIMEOUT", "10"))
 DEFAULT_ATTENDANCE_DIRECTION = os.getenv("DEFAULT_ATTENDANCE_DIRECTION", "CHECK_IN")
@@ -1259,12 +1289,12 @@ def upload_face_to_device_sdk(user_id: int, card_no: str, image_path: str, timeo
             last_result = result
 
             if result.get("ok"):
-                result["variant_attempts"] = all_attempts
+                result["variant_attempts"] = [dict(attempt) for attempt in all_attempts]
                 return result
 
     if last_result:
         last_result = dict(last_result)
-        last_result["variant_attempts"] = all_attempts
+        last_result["variant_attempts"] = [dict(attempt) for attempt in all_attempts]
         return last_result
 
     return {
